@@ -10,6 +10,9 @@ from collections import deque
 import cv2 as cv
 import numpy as np
 import mediapipe as mp
+import platform
+import ctypes
+import time
 
 from utils import CvFpsCalc
 from model import KeyPointClassifier
@@ -51,6 +54,38 @@ def main():
     min_tracking_confidence = args.min_tracking_confidence
 
     use_brect = True
+
+    # OS mouse control setup (Windows only)
+    is_windows = platform.system() == 'Windows'
+    user32 = ctypes.windll.user32 if is_windows else None
+
+    def get_screen_size():
+        if is_windows:
+            return user32.GetSystemMetrics(0), user32.GetSystemMetrics(1)
+        else:
+            # Fallback to camera size if not Windows (no-op env)
+            return cap_width, cap_height
+
+    def move_cursor(x, y):
+        if is_windows:
+            user32.SetCursorPos(int(x), int(y))
+        # Else: no-op on non-Windows
+
+    def take_screenshot():
+        """Trigger a Windows screenshot: Win + PrintScreen saves to Pictures/Screenshots."""
+        if not is_windows:
+            return
+        VK_LWIN = 0x5B
+        VK_SNAPSHOT = 0x2C
+        KEYEVENTF_KEYUP = 0x0002
+        # Press LWIN down
+        user32.keybd_event(VK_LWIN, 0, 0, 0)
+        # Press SNAPSHOT
+        user32.keybd_event(VK_SNAPSHOT, 0, 0, 0)
+        time.sleep(0.03)
+        # Release SNAPSHOT, then LWIN
+        user32.keybd_event(VK_SNAPSHOT, 0, KEYEVENTF_KEYUP, 0)
+        user32.keybd_event(VK_LWIN, 0, KEYEVENTF_KEYUP, 0)
 
     # Camera preparation ###############################################################
     cap = cv.VideoCapture(cap_device)
@@ -98,6 +133,11 @@ def main():
     #  ########################################################################
     mode = 0
 
+    # Gesture action state
+    prev_open_active = False
+    last_shot_time = 0.0
+    screenshot_flash_until = 0.0
+
     while True:
         fps = cvFpsCalc.get()
 
@@ -123,6 +163,7 @@ def main():
 
         #  ####################################################################
         if results.multi_hand_landmarks is not None:
+            open_detected_this_frame = False
             for hand_landmarks, handedness in zip(results.multi_hand_landmarks,
                                                   results.multi_handedness):
                 # Bounding box calculation
@@ -158,6 +199,42 @@ def main():
                 most_common_fg_id = Counter(
                     finger_gesture_history).most_common()
 
+                # Mouse control: Map right-hand Pointer gesture to OS cursor
+                try:
+                    label = handedness.classification[0].label
+                except Exception:
+                    label = ''
+
+                if is_windows and label.startswith('Right') and hand_sign_id == 2:
+                    # Index fingertip in image coords
+                    ix, iy = landmark_list[8]
+                    img_h, img_w = debug_image.shape[0], debug_image.shape[1]
+                    screen_w, screen_h = get_screen_size()
+
+                    # Normalize from image space to screen space
+                    sx = int(ix / max(1, img_w) * screen_w)
+                    sy = int(iy / max(1, img_h) * screen_h)
+
+                    # Simple smoothing using exponential moving average
+                    if not hasattr(main, "_cursor_prev"):
+                        main._cursor_prev = (sx, sy)
+                    px, py = main._cursor_prev
+                    alpha = 0.35  # smoothing factor (0-1), higher = snappier
+                    smx = int(alpha * sx + (1 - alpha) * px)
+                    smy = int(alpha * sy + (1 - alpha) * py)
+                    main._cursor_prev = (smx, smy)
+
+                    move_cursor(smx, smy)
+
+                # Screenshot: Right hand Open gesture
+                if is_windows and label.startswith('Right') and hand_sign_id == 0:
+                    open_detected_this_frame = True
+                    now = time.time()
+                    if (not prev_open_active) and (now - last_shot_time > 1.5):
+                        take_screenshot()
+                        last_shot_time = now
+                        screenshot_flash_until = now + 1.0  # show overlay ~1s
+
                 # Drawing part
                 debug_image = draw_bounding_rect(use_brect, debug_image, brect)
                 debug_image = draw_landmarks(debug_image, landmark_list)
@@ -168,11 +245,17 @@ def main():
                     keypoint_classifier_labels[hand_sign_id],
                     point_history_classifier_labels[most_common_fg_id[0][0]],
                 )
+            # Update Open gesture state across frames
+            prev_open_active = open_detected_this_frame
         else:
             point_history.append([0, 0])
+            prev_open_active = False
 
         debug_image = draw_point_history(debug_image, point_history)
         debug_image = draw_info(debug_image, fps, mode, number)
+        # If screenshot was just taken, overlay a banner
+        if time.time() < screenshot_flash_until:
+            debug_image = draw_screenshot_banner(debug_image)
 
         # Screen reflection #############################################################
         cv.imshow('Hand Gesture Recognition', debug_image)
@@ -296,7 +379,7 @@ def logging_csv(number, mode, landmark_list, point_history_list):
 
 def draw_landmarks(image, landmark_point):
     if len(landmark_point) > 0:
-        # Thumb
+    # Thumb
         cv.line(image, tuple(landmark_point[2]), tuple(landmark_point[3]),
                 (0, 0, 0), 6)
         cv.line(image, tuple(landmark_point[2]), tuple(landmark_point[3]),
@@ -394,87 +477,87 @@ def draw_landmarks(image, landmark_point):
 
     # Key Points
     for index, landmark in enumerate(landmark_point):
-        if index == 0:  # 手首1
+    if index == 0:  # Wrist 1
             cv.circle(image, (landmark[0], landmark[1]), 5, (255, 255, 255),
                       -1)
             cv.circle(image, (landmark[0], landmark[1]), 5, (0, 0, 0), 1)
-        if index == 1:  # 手首2
+    if index == 1:  # Wrist 2
             cv.circle(image, (landmark[0], landmark[1]), 5, (255, 255, 255),
                       -1)
             cv.circle(image, (landmark[0], landmark[1]), 5, (0, 0, 0), 1)
-        if index == 2:  # 親指：付け根
+    if index == 2:  # Thumb base
             cv.circle(image, (landmark[0], landmark[1]), 5, (255, 255, 255),
                       -1)
             cv.circle(image, (landmark[0], landmark[1]), 5, (0, 0, 0), 1)
-        if index == 3:  # 親指：第1関節
+    if index == 3:  # Thumb first joint
             cv.circle(image, (landmark[0], landmark[1]), 5, (255, 255, 255),
                       -1)
             cv.circle(image, (landmark[0], landmark[1]), 5, (0, 0, 0), 1)
-        if index == 4:  # 親指：指先
+    if index == 4:  # Thumb tip
             cv.circle(image, (landmark[0], landmark[1]), 8, (255, 255, 255),
                       -1)
             cv.circle(image, (landmark[0], landmark[1]), 8, (0, 0, 0), 1)
-        if index == 5:  # 人差指：付け根
+    if index == 5:  # Index finger base
             cv.circle(image, (landmark[0], landmark[1]), 5, (255, 255, 255),
                       -1)
             cv.circle(image, (landmark[0], landmark[1]), 5, (0, 0, 0), 1)
-        if index == 6:  # 人差指：第2関節
+    if index == 6:  # Index finger second joint
             cv.circle(image, (landmark[0], landmark[1]), 5, (255, 255, 255),
                       -1)
             cv.circle(image, (landmark[0], landmark[1]), 5, (0, 0, 0), 1)
-        if index == 7:  # 人差指：第1関節
+    if index == 7:  # Index finger first joint
             cv.circle(image, (landmark[0], landmark[1]), 5, (255, 255, 255),
                       -1)
             cv.circle(image, (landmark[0], landmark[1]), 5, (0, 0, 0), 1)
-        if index == 8:  # 人差指：指先
+    if index == 8:  # Index finger tip
             cv.circle(image, (landmark[0], landmark[1]), 8, (255, 255, 255),
                       -1)
             cv.circle(image, (landmark[0], landmark[1]), 8, (0, 0, 0), 1)
-        if index == 9:  # 中指：付け根
+    if index == 9:  # Middle finger base
             cv.circle(image, (landmark[0], landmark[1]), 5, (255, 255, 255),
                       -1)
             cv.circle(image, (landmark[0], landmark[1]), 5, (0, 0, 0), 1)
-        if index == 10:  # 中指：第2関節
+    if index == 10:  # Middle finger second joint
             cv.circle(image, (landmark[0], landmark[1]), 5, (255, 255, 255),
                       -1)
             cv.circle(image, (landmark[0], landmark[1]), 5, (0, 0, 0), 1)
-        if index == 11:  # 中指：第1関節
+    if index == 11:  # Middle finger first joint
             cv.circle(image, (landmark[0], landmark[1]), 5, (255, 255, 255),
                       -1)
             cv.circle(image, (landmark[0], landmark[1]), 5, (0, 0, 0), 1)
-        if index == 12:  # 中指：指先
+    if index == 12:  # Middle finger tip
             cv.circle(image, (landmark[0], landmark[1]), 8, (255, 255, 255),
                       -1)
             cv.circle(image, (landmark[0], landmark[1]), 8, (0, 0, 0), 1)
-        if index == 13:  # 薬指：付け根
+    if index == 13:  # Ring finger base
             cv.circle(image, (landmark[0], landmark[1]), 5, (255, 255, 255),
                       -1)
             cv.circle(image, (landmark[0], landmark[1]), 5, (0, 0, 0), 1)
-        if index == 14:  # 薬指：第2関節
+    if index == 14:  # Ring finger second joint
             cv.circle(image, (landmark[0], landmark[1]), 5, (255, 255, 255),
                       -1)
             cv.circle(image, (landmark[0], landmark[1]), 5, (0, 0, 0), 1)
-        if index == 15:  # 薬指：第1関節
+    if index == 15:  # Ring finger first joint
             cv.circle(image, (landmark[0], landmark[1]), 5, (255, 255, 255),
                       -1)
             cv.circle(image, (landmark[0], landmark[1]), 5, (0, 0, 0), 1)
-        if index == 16:  # 薬指：指先
+    if index == 16:  # Ring finger tip
             cv.circle(image, (landmark[0], landmark[1]), 8, (255, 255, 255),
                       -1)
             cv.circle(image, (landmark[0], landmark[1]), 8, (0, 0, 0), 1)
-        if index == 17:  # 小指：付け根
+    if index == 17:  # Little finger base
             cv.circle(image, (landmark[0], landmark[1]), 5, (255, 255, 255),
                       -1)
             cv.circle(image, (landmark[0], landmark[1]), 5, (0, 0, 0), 1)
-        if index == 18:  # 小指：第2関節
+    if index == 18:  # Little finger second joint
             cv.circle(image, (landmark[0], landmark[1]), 5, (255, 255, 255),
                       -1)
             cv.circle(image, (landmark[0], landmark[1]), 5, (0, 0, 0), 1)
-        if index == 19:  # 小指：第1関節
+    if index == 19:  # Little finger first joint
             cv.circle(image, (landmark[0], landmark[1]), 5, (255, 255, 255),
                       -1)
             cv.circle(image, (landmark[0], landmark[1]), 5, (0, 0, 0), 1)
-        if index == 20:  # 小指：指先
+    if index == 20:  # Little finger tip
             cv.circle(image, (landmark[0], landmark[1]), 8, (255, 255, 255),
                       -1)
             cv.circle(image, (landmark[0], landmark[1]), 8, (0, 0, 0), 1)
@@ -536,6 +619,20 @@ def draw_info(image, fps, mode, number):
             cv.putText(image, "NUM:" + str(number), (10, 110),
                        cv.FONT_HERSHEY_SIMPLEX, 0.6, (255, 255, 255), 1,
                        cv.LINE_AA)
+    return image
+
+
+def draw_screenshot_banner(image):
+    text = "Screenshot!"
+    font = cv.FONT_HERSHEY_SIMPLEX
+    scale = 1.2
+    thickness = 3
+    (text_w, text_h), baseline = cv.getTextSize(text, font, scale, thickness)
+    x, y = 10, 150
+    cv.rectangle(image, (x - 10, y - text_h - 14),
+                 (x + text_w + 10, y + baseline + 10), (0, 140, 255), -1)
+    cv.putText(image, text, (x, y), font, scale, (255, 255, 255), thickness,
+               cv.LINE_AA)
     return image
 
 
